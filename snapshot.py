@@ -239,48 +239,98 @@ def get_quidax_data(usdt_thb_rate=33.7):
         print(f"Error fetching Quidax data: {e}")
         return []
 
+def _parse_tokocrypto_products(data, usdt_thb_rate):
+    usdt_idr_price = 0.0
+    for item in data:
+        if item.get('s') == 'USDT_IDR':
+            usdt_idr_price = float(item.get('c') or 0)
+            break
+    if usdt_idr_price <= 0:
+        usdt_idr_price = 18175.0
+
+    idr_thb_rate = usdt_thb_rate / usdt_idr_price
+    pairs = []
+    for item in data:
+        if item.get('q') == 'IDR' and item.get('st') == 'TRADING':
+            try:
+                sym = item['s'].replace('_', '')
+                quote_vol_idr = float(item.get('qv') or 0)
+                last_price = float(item.get('c') or 0)
+                pairs.append({
+                    'symbol': sym,
+                    'quoteVolume': quote_vol_idr * idr_thb_rate,
+                    'lastPrice': last_price
+                })
+            except (ValueError, TypeError, KeyError):
+                continue
+    return pairs, idr_thb_rate
+
+def _parse_tokocrypto_ticker24hr(data, usdt_thb_rate):
+    now_ms = int(time.time() * 1000)
+    max_age_ms = 48 * 3600 * 1000
+    usdt_idr_price = 0.0
+    for item in data:
+        if item.get('symbol') == 'USDTIDR':
+            usdt_idr_price = float(item.get('lastPrice') or 0)
+            break
+    if usdt_idr_price <= 0:
+        usdt_idr_price = 18175.0
+
+    idr_thb_rate = usdt_thb_rate / usdt_idr_price
+    pairs = []
+    for item in data:
+        sym = item.get('symbol', '')
+        if sym.endswith('IDR') and not sym.endswith('BIDR'):
+            close_time = int(item.get('closeTime') or 0)
+            if close_time > 0 and (now_ms - close_time) > max_age_ms:
+                continue
+            try:
+                quote_vol_idr = float(item.get('quoteVolume') or 0)
+                last_price = float(item.get('lastPrice') or 0)
+                pairs.append({
+                    'symbol': sym,
+                    'quoteVolume': quote_vol_idr * idr_thb_rate,
+                    'lastPrice': last_price
+                })
+            except (ValueError, TypeError):
+                continue
+    return pairs, idr_thb_rate
+
 def get_tokocrypto_data(usdt_thb_rate=33.7):
-    try:
-        print("Fetching Tokocrypto IDR pairs...")
-        url = 'https://www.tokocrypto.asia/api/v3/ticker/24hr'
-        resp = requests.get(url, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-        
-        # Find USDTIDR price to compute IDR -> THB rate
-        usdt_idr_price = 0.0
-        for item in data:
-            if item.get('symbol') == 'USDTIDR':
-                usdt_idr_price = float(item.get('lastPrice', 0))
-                break
-                
-        if usdt_idr_price <= 0:
-            usdt_idr_price = 18175.0
-            
-        idr_thb_rate = usdt_thb_rate / usdt_idr_price
-        
-        pairs = []
-        for item in data:
-            sym = item.get('symbol', '')
-            if sym.endswith('IDR') and not sym.endswith('BIDR'):
-                try:
-                    quote_vol_idr = float(item.get('quoteVolume', 0))
-                    last_price = float(item.get('lastPrice', 0))
-                    quote_vol_thb = quote_vol_idr * idr_thb_rate
-                    pairs.append({
-                        'symbol': sym,
-                        'quoteVolume': quote_vol_thb,
-                        'lastPrice': last_price
-                    })
-                except (ValueError, TypeError):
-                    continue
-                    
-        pairs.sort(key=lambda x: x['quoteVolume'], reverse=True)
-        print(f"Successfully fetched {len(pairs)} IDR pairs from Tokocrypto (converted with rate {idr_thb_rate:.8f} THB/IDR).")
-        return pairs
-    except Exception as e:
-        print(f"Error fetching Tokocrypto data: {e}")
-        return []
+    print("Fetching Tokocrypto IDR pairs...")
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'application/json'
+    }
+    sources = [
+        ('tokocrypto.com/bapi', 'https://www.tokocrypto.com/bapi/asset/v2/public/asset-service/product/get-products?includeEtf=true', 'products'),
+        ('data-api.binance.vision', 'https://data-api.binance.vision/api/v3/ticker/24hr', 'ticker24hr'),
+        ('tokocrypto.asia', 'https://www.tokocrypto.asia/api/v3/ticker/24hr', 'ticker24hr'),
+    ]
+
+    for name, url, kind in sources:
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            if resp.status_code != 200:
+                print(f"Tokocrypto source {name} returned HTTP {resp.status_code}: {resp.text[:200]}")
+                continue
+            payload = resp.json()
+            if kind == 'products':
+                items = payload.get('data') or []
+                pairs, idr_thb_rate = _parse_tokocrypto_products(items, usdt_thb_rate)
+            else:
+                pairs, idr_thb_rate = _parse_tokocrypto_ticker24hr(payload, usdt_thb_rate)
+
+            if pairs:
+                pairs.sort(key=lambda x: x['quoteVolume'], reverse=True)
+                print(f"Successfully fetched {len(pairs)} IDR pairs from Tokocrypto via {name} (rate {idr_thb_rate:.8f} THB/IDR).")
+                return pairs
+            print(f"Tokocrypto source {name} returned 0 IDR pairs.")
+        except Exception as e:
+            print(f"Error fetching Tokocrypto via {name}: {e}")
+
+    print("All Tokocrypto sources failed.")
+    return []
 
 def update_excel(bitkub_data, binance_data, orbix_data, innovestx_data, quidax_data, tokocrypto_data):
     if os.path.exists(EXCEL_FILE):
@@ -298,14 +348,6 @@ def update_excel(bitkub_data, binance_data, orbix_data, innovestx_data, quidax_d
     for sn in sheet_names:
         if sn not in wb.sheetnames:
             wb.create_sheet(sn)
-
-    # If Quidax sheet contains old USDT columns, reset it for NGN pairs
-    if "Quidax" in wb.sheetnames:
-        ws_q = wb["Quidax"]
-        col2_val = ws_q.cell(row=1, column=2).value
-        if col2_val and "USDT" in str(col2_val):
-            del wb["Quidax"]
-            wb.create_sheet("Quidax")
             
     # 1. Update Top Section (Top 5 Summary Sheet)
     ws_summary = wb["Top 5 Summary"]
